@@ -1,0 +1,547 @@
+import os, io, time, json, sqlite3, uuid, secrets, random
+from urllib.parse import quote_plus
+from flask import Flask, request, redirect, render_template_string, send_file, flash, jsonify, abort
+
+import requests  # for HTTP steps and webhook triggers
+
+# -----------------------------
+# App setup
+# -----------------------------
+app = Flask(__name__)
+app.secret_key = os.getenv("SECRET_KEY", "amir-dev-secret-keep-it-safe")
+BRAND = os.getenv("BRAND_NAME", "Amir Automator")
+
+# Directories
+UPLOAD_DIR = "uploads"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+DB = "state.db"
+
+# -----------------------------
+# Database helpers
+# -----------------------------
+def db():
+    conn = sqlite3.connect(DB)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    with db() as conn:
+        c = conn.cursor()
+        # Leads/tasks
+        c.execute("""CREATE TABLE IF NOT EXISTS tasks (
+            id TEXT PRIMARY KEY,
+            goal TEXT,            -- freeform: name | email | message
+            status TEXT,
+            created_at INTEGER
+        )""")
+        # Steps: general log for actions/workflows
+        c.execute("""CREATE TABLE IF NOT EXISTS steps (
+            id TEXT PRIMARY KEY,
+            task_id TEXT,
+            agent TEXT,
+            action TEXT,
+            input TEXT,
+            output TEXT,
+            status TEXT,
+            created_at INTEGER
+        )""")
+        # Pages: simple page builder
+        c.execute("""CREATE TABLE IF NOT EXISTS pages (
+            id TEXT PRIMARY KEY,
+            slug TEXT UNIQUE,
+            title TEXT,
+            body TEXT,
+            created_at INTEGER
+        )""")
+        # Workflows: JSON definition stored as text
+        c.execute("""CREATE TABLE IF NOT EXISTS workflows (
+            id TEXT PRIMARY KEY,
+            name TEXT,
+            definition TEXT,      -- JSON
+            created_at INTEGER
+        )""")
+        # Webhook logs
+        c.execute("""CREATE TABLE IF NOT EXISTS webhooks (
+            id TEXT PRIMARY KEY,
+            name TEXT,
+            headers TEXT,
+            payload TEXT,
+            created_at INTEGER
+        )""")
+
+init_db()
+
+# -----------------------------
+# Utilities
+# -----------------------------
+def now_ts():
+    return int(time.time())
+
+def fmt_ts(ts):
+    try:
+        return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(int(ts)))
+    except Exception:
+        return str(ts)
+
+# Pluggable AI client (OpenAI-compatible)
+# Set AI_BASE_URL and AI_API_KEY; MODEL defaults to gpt-4o-mini or any served model
+AI_BASE_URL = os.getenv("AI_BASE_URL", "").strip()  # e.g., https://api.openai.com/v1 or other
+AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
+AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini")
+
+def ai_generate(system_prompt, user_prompt):
+    """
+    Minimal OpenAI-compatible text generation.
+    If no key/base provided, returns a helpful placeholder.
+    """
+    if not AI_BASE_URL or not AI_API_KEY:
+        # Placeholder output so tools still demo without keys
+        return f"(Demo output)\n\n{user_prompt}\n\n— Clear, benefit-focused, and ready to ship."
+    try:
+        url = f"{AI_BASE_URL.rstrip('/')}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {AI_API_KEY}",
+            "Content-Type": "application/json"
+        }
+        data = {
+            "model": AI_MODEL,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
+            "temperature": 0.7
+        }
+        resp = requests.post(url, headers=headers, json=data, timeout=60)
+        resp.raise_for_status()
+        j = resp.json()
+        return j["choices"][0]["message"]["content"].strip()
+    except Exception as e:
+        return f"(AI error) {e}\n\nUsing demo output instead:\n{user_prompt}\n— Crisp, specific, value-driven."
+
+# -----------------------------
+# Homepage (lead capture)
+# -----------------------------
+@app.route("/", methods=["GET", "POST"])
+def home():
+    if request.method == "POST":
+        name = request.form.get("name","").strip()
+        email = request.form.get("email","").strip()
+        message = request.form.get("message","").strip()
+        with db() as conn:
+            c = conn.cursor()
+            c.execute(
+                "INSERT INTO tasks (id, goal, status, created_at) VALUES (?, ?, ?, ?)",
+                [str(uuid.uuid4()), f"{name} | {email} | {message}", "new", now_ts()]
+            )
+        flash("Thanks! Your message has been received.")
+        return redirect("/")
+    return render_template_string("""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>{{ brand }}</title>
+        <style>
+            body { font-family: Arial; padding: 40px; background: #f4f4f4; }
+            h1 { color: #333; }
+            form { background: white; padding: 20px; border-radius: 8px; max-width: 420px; margin: auto; }
+            input, textarea { width: 100%; margin-bottom: 10px; padding: 10px; border: 1px solid #ccc; border-radius: 4px; }
+            button { background: #007bff; color: white; border: none; padding: 10px 20px; border-radius: 4px; cursor: pointer; }
+            .flash { color: green; text-align: center; margin-bottom: 20px; }
+            .top-links { text-align: center; margin: 20px 0; }
+            .top-links a { margin: 0 8px; }
+        </style>
+    </head>
+    <body>
+        <h1>{{ brand }}</h1>
+        <div class="top-links">
+            <a href="/dashboard">Dashboard</a> •
+            <a href="/admin/leads">Leads</a> •
+            <a href="/builder/pages">Pages</a>
+        </div>
+        {% with messages = get_flashed_messages() %}
+          {% if messages %}
+            <div class="flash">{{ messages[0] }}</div>
+          {% endif %}
+        {% endwith %}
+        <form method="POST">
+            <input type="text" name="name" placeholder="Your Name" required>
+            <input type="email" name="email" placeholder="Your Email" required>
+            <textarea name="message" placeholder="Your Message" required></textarea>
+            <button type="submit">Submit</button>
+        </form>
+    </body>
+    </html>
+    """, brand=BRAND)
+
+# -----------------------------
+# Health
+# -----------------------------
+@app.route("/health")
+def health():
+    return "ok", 200
+
+# -----------------------------
+# Leads admin + CSV
+# -----------------------------
+@app.route("/admin/leads")
+def admin_leads():
+    try:
+        with db() as conn:
+            c = conn.cursor()
+            c.execute("SELECT id, goal, status, created_at FROM tasks ORDER BY created_at DESC LIMIT 200")
+            rows = c.fetchall()
+    except Exception as e:
+        return f"<h2>Error loading leads</h2><pre>{str(e)}</pre>", 500
+
+    items = []
+    for r in rows:
+        items.append(f"<li><code>{r[1]}</code> — <small>{fmt_ts(r[3])}</small></li>")
+    return render_template_string("""
+    <h2>Latest Leads</h2>
+    <p><a href="/admin/leads.csv">Download CSV</a> • <a href="/dashboard">Dashboard</a> • <a href="/">Home</a></p>
+    <ul>{{ items|safe }}</ul>
+    """, items="\n".join(items))
+
+@app.route("/admin/leads.csv")
+def export_leads_csv():
+    try:
+        with db() as conn:
+            c = conn.cursor()
+            c.execute("SELECT goal, status, created_at FROM tasks ORDER BY created_at DESC")
+            rows = c.fetchall()
+    except Exception as e:
+        return f"Error: {str(e)}", 500
+
+    lines = ["goal,status,created_at"]
+    for r in rows:
+        lines.append(f"\"{r[0]}\",\"{r[1]}\",\"{fmt_ts(r[2])}\"")
+    csv_data = "\n".join(lines)
+    return send_file(io.BytesIO(csv_data.encode()), mimetype="text/csv", as_attachment=True, download_name="leads.csv")
+
+# -----------------------------
+# Styled dashboard
+# -----------------------------
+@app.route("/dashboard")
+def dashboard():
+    return render_template_string("""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <title>{{ brand }} — Dashboard</title>
+      <style>
+        body { font-family: Arial; padding: 40px; background: #fafafa; }
+        h1 { margin-bottom: 10px; }
+        .nav { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 20px; }
+        .card { background: #fff; border: 1px solid #eee; border-radius: 8px; padding: 16px; }
+        .card h3 { margin: 0 0 8px 0; }
+        a.btn { display: inline-block; background: #007bff; color: #fff; padding: 8px 12px; border-radius: 6px; text-decoration: none; }
+        .top { display: flex; justify-content: space-between; align-items: center; }
+        .muted { color: #777; font-size: 14px; }
+      </style>
+    </head>
+    <body>
+      <div class="top">
+        <h1>{{ brand }}</h1>
+        <div class="muted">v0.2 — self-hosted</div>
+      </div>
+      <p>Build pages, capture leads, run tools, trigger webhooks, and generate AI content.</p>
+      <div class="nav">
+        <div class="card">
+          <h3>Leads</h3>
+          <p>View and export submissions.</p>
+          <a class="btn" href="/admin/leads">Open</a>
+        </div>
+        <div class="card">
+          <h3>Pages</h3>
+          <p>Build and publish simple pages.</p>
+          <a class="btn" href="/builder/pages">Open</a>
+        </div>
+        <div class="card">
+          <h3>GenAI copywriter</h3>
+          <p>Write ads, cold outreach, headlines.</p>
+          <a class="btn" href="/tools/copywriter">Open</a>
+        </div>
+        <div class="card">
+          <h3>Resume builder</h3>
+          <p>Generate clean resume text.</p>
+          <a class="btn" href="/tools/resume">Open</a>
+        </div>
+        <div class="card">
+          <h3>File uploader</h3>
+          <p>Upload and store files.</p>
+          <a class="btn" href="/tools/upload">Open</a>
+        </div>
+        <div class="card">
+          <h3>Workflows</h3>
+          <p>Define JSON workflows and trigger webhooks.</p>
+          <a class="btn" href="/workflows">Open</a>
+        </div>
+        <div class="card">
+          <h3>Inbound webhooks</h3>
+          <p>Receive and log external events.</p>
+          <a class="btn" href="/integrations/webhook-test">Docs</a>
+        </div>
+      </div>
+      <p style="margin-top:30px"><a href="/">← Back to Home</a></p>
+    </body>
+    </html>
+    """, brand=BRAND)
+
+# -----------------------------
+# Tools
+# -----------------------------
+@app.route("/tools/copywriter", methods=["GET", "POST"])
+def tool_copywriter():
+    output = ""
+    if request.method == "POST":
+        prompt = request.form.get("prompt", "").strip()
+        if prompt:
+            system = "You write concise, persuasive copy with clear benefits and CTAs."
+            output = ai_generate(system, prompt)
+    return render_template_string("""
+    <h2>GenAI Copywriter</h2>
+    <form method="POST">
+      <textarea name="prompt" rows="4" cols="80" placeholder="Describe the product, audience, and goal..."></textarea><br>
+      <button type="submit">Draft</button>
+    </form>
+    {% if output %}<pre>{{ output }}</pre>{% endif %}
+    <p><a href="/dashboard">← Back</a></p>
+    """, output=output)
+
+@app.route("/tools/resume", methods=["GET", "POST"])
+def tool_resume():
+    resume = ""
+    if request.method == "POST":
+        name = request.form.get("name","").strip()
+        role = request.form.get("role","").strip()
+        skills = request.form.get("skills","").strip()
+        bullets = request.form.get("bullets","").strip()
+        content = f"""{name} — {role}
+
+Skills
+- {skills}
+
+Experience
+- {bullets}
+
+Links
+- WhatsApp: https://wa.me/{os.environ.get("WHATSAPP_NUMBER","91XXXXXXXXXX")}
+"""
+        # Optional AI polish
+        if request.form.get("polish") == "on":
+            system = "You format resumes in clean plain text."
+            content = ai_generate(system, f"Polish this resume:\n\n{content}")
+        resume = content
+    return render_template_string("""
+    <h2>Resume Builder</h2>
+    <form method="POST">
+      <input name="name" placeholder="Your Name"><br>
+      <input name="role" placeholder="Target Role"><br>
+      <input name="skills" placeholder="Python, Zapier, n8n, GenAI, ..."><br>
+      <textarea name="bullets" rows="4" cols="80" placeholder="Achievements (STAR format recommended)"></textarea><br>
+      <label><input type="checkbox" name="polish"> AI polish</label><br><br>
+      <button type="submit">Generate</button>
+    </form>
+    {% if resume %}<pre>{{ resume }}</pre>{% endif %}
+    <p><a href="/dashboard">← Back</a></p>
+    """, resume=resume)
+
+@app.route("/tools/upload", methods=["GET", "POST"])
+def tool_upload():
+    output = ""
+    if request.method == "POST":
+        file = request.files.get("file")
+        if file and file.filename:
+            path = os.path.join(UPLOAD_DIR, file.filename)
+            file.save(path)
+            output = f"Saved to {path}"
+    return render_template_string("""
+    <h2>File Uploader</h2>
+    <form method="POST" enctype="multipart/form-data">
+      <input type="file" name="file">
+      <button type="submit">Upload</button>
+    </form>
+    {% if output %}<pre>{{ output }}</pre>{% endif %}
+    <p><a href="/dashboard">← Back</a></p>
+    """, output=output)
+
+# -----------------------------
+# Page builder
+# -----------------------------
+@app.route("/builder/pages")
+def builder_pages():
+    with db() as conn:
+        c = conn.cursor()
+        c.execute("SELECT id, slug, title, created_at FROM pages ORDER BY created_at DESC")
+        rows = c.fetchall()
+    rows_html = "\n".join([
+        f"<li><b>{r[2]}</b> — /p/{r[1]} — <small>{fmt_ts(r[3])}</small></li>"
+        for r in rows
+    ])
+    return render_template_string("""
+    <h2>Pages</h2>
+    <p><a href="/builder/new">Create new page</a> • <a href="/dashboard">Dashboard</a></p>
+    <ul>{{ rows_html|safe }}</ul>
+    """, rows_html=rows_html or "<li>No pages yet</li>")
+
+@app.route("/builder/new", methods=["GET", "POST"])
+def builder_new():
+    msg = ""
+    if request.method == "POST":
+        slug = request.form.get("slug","").strip().lower().replace(" ", "-")
+        title = request.form.get("title","").strip()
+        body = request.form.get("body","").strip()
+        if not slug or not title or not body:
+            msg = "All fields required."
+        else:
+            with db() as conn:
+                c = conn.cursor()
+                try:
+                    c.execute("INSERT INTO pages (id, slug, title, body, created_at) VALUES (?, ?, ?, ?, ?)",
+                              [str(uuid.uuid4()), slug, title, body, now_ts()])
+                    return redirect(f"/p/{slug}")
+                except sqlite3.IntegrityError:
+                    msg = "Slug already exists. Choose another."
+    return render_template_string("""
+    <h2>New Page</h2>
+    {% if msg %}<p style="color:red">{{ msg }}</p>{% endif %}
+    <form method="POST">
+      <input name="slug" placeholder="unique-slug"><br>
+      <input name="title" placeholder="Page Title"><br>
+      <textarea name="body" rows="8" cols="80" placeholder="HTML or text content"></textarea><br>
+      <button type="submit">Publish</button>
+    </form>
+    <p><a href="/builder/pages">← Back</a></p>
+    """, msg=msg)
+
+@app.route("/p/<slug>")
+def render_page(slug):
+    with db() as conn:
+        c = conn.cursor()
+        c.execute("SELECT title, body FROM pages WHERE slug = ?", [slug])
+        row = c.fetchone()
+    if not row:
+        abort(404)
+    title, body = row[0], row[1]
+    return render_template_string(f"""
+    <!DOCTYPE html>
+    <html>
+    <head><title>{{{{ title }}}}</title></head>
+    <body style="font-family:Arial;padding:40px;max-width:800px;margin:auto">
+      <h1>{{{{ title }}}}</h1>
+      <div>{body}</div>
+      <p style="margin-top:30px"><a href="/">Home</a></p>
+    </body>
+    </html>
+    """, title=title)
+
+# -----------------------------
+# Workflows (simple JSON + webhook triggers)
+# -----------------------------
+@app.route("/workflows", methods=["GET", "POST"])
+def workflows_list():
+    if request.method == "POST":
+        name = request.form.get("name","").strip()
+        definition = request.form.get("definition","").strip()
+        # Validate JSON
+        try:
+            parsed = json.loads(definition or "{}")
+        except Exception as e:
+            return f"<h2>Invalid JSON</h2><pre>{e}</pre><p><a href='/workflows'>Back</a></p>", 400
+        with db() as conn:
+            c = conn.cursor()
+            wf_id = str(uuid.uuid4())
+            c.execute("INSERT INTO workflows (id, name, definition, created_at) VALUES (?, ?, ?, ?)",
+                      [wf_id, name, json.dumps(parsed), now_ts()])
+        return redirect("/workflows")
+    with db() as conn:
+        c = conn.cursor()
+        c.execute("SELECT id, name, definition, created_at FROM workflows ORDER BY created_at DESC")
+        rows = c.fetchall()
+    list_html = "\n".join([
+        f"<li><b>{r[1]}</b> — <small>{fmt_ts(r[3])}</small> — <a href='/workflows/run/{r[0]}'>Run</a></li>"
+        for r in rows
+    ]) or "<li>No workflows yet</li>"
+    example = {
+        "steps": [
+            {"type": "http_post", "url": "https://en1n8n.example/webhook/test", "json": {"hello": "world"}},
+            {"type": "http_post", "url": "https://hook.us1.make.com/xyz", "json": {"lead": "from-amir"}},
+            {"type": "http_post", "url": "https://hooks.zapier.com/hooks/catch/xxx/yyy", "json": {"event": "ping"}}
+        ]
+    }
+    return render_template_string("""
+    <h2>Workflows</h2>
+    <form method="POST">
+      <input name="name" placeholder="Workflow name"><br>
+      <textarea name="definition" rows="10" cols="100" placeholder='{{ example }}'></textarea><br>
+      <button type="submit">Save</button>
+    </form>
+    <h3>Saved</h3>
+    <ul>{{ list_html|safe }}</ul>
+    <p><a href="/dashboard">← Back</a></p>
+    """, list_html=list_html, example=json.dumps(example, indent=2))
+
+@app.route("/workflows/run/<wf_id>")
+def workflows_run(wf_id):
+    with db() as conn:
+        c = conn.cursor()
+        c.execute("SELECT definition FROM workflows WHERE id = ?", [wf_id])
+        row = c.fetchone()
+    if not row:
+        return "Workflow not found", 404
+    try:
+        definition = json.loads(row[0])
+    except Exception as e:
+        return f"Invalid workflow JSON: {e}", 400
+
+    results = []
+    for step in definition.get("steps", []):
+        if step.get("type") == "http_post":
+            url = step.get("url")
+            payload = step.get("json", {})
+            try:
+                resp = requests.post(url, json=payload, timeout=30)
+                results.append({"type":"http_post", "url": url, "status": resp.status_code, "body": resp.text[:500]})
+            except Exception as e:
+                results.append({"type":"http_post", "url": url, "error": str(e)})
+        else:
+            results.append({"type": step.get("type","unknown"), "error":"Unsupported step type"})
+
+    return render_template_string("""
+    <h2>Workflow run result</h2>
+    <pre>{{ j }}</pre>
+    <p><a href="/workflows">← Back</a></p>
+    """, j=json.dumps(results, indent=2))
+
+# -----------------------------
+# Inbound webhooks
+# -----------------------------
+@app.route("/integrations/webhook/<name>", methods=["GET","POST"])
+def inbound_webhook(name):
+    try:
+        headers_dump = json.dumps({k:v for k,v in request.headers.items()})
+        payload_dump = json.dumps(request.get_json(silent=True) or request.values.to_dict() or {})
+        with db() as conn:
+            c = conn.cursor()
+            c.execute("INSERT INTO webhooks (id, name, headers, payload, created_at) VALUES (?, ?, ?, ?, ?)",
+                      [str(uuid.uuid4()), name, headers_dump, payload_dump, now_ts()])
+        return jsonify({"ok": True, "name": name}), 200
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+@app.route("/integrations/webhook-test")
+def inbound_webhook_docs():
+    return render_template_string("""
+    <h2>Inbound webhooks</h2>
+    <p>Send POST or GET to /integrations/webhook/<b>your-channel</b></p>
+    <p>Example: <code>curl -X POST -H "Content-Type: application/json" -d '{"hello":"world"}' {{ base }}/integrations/webhook/test</code></p>
+    <p><a href="/dashboard">← Back</a></p>
+    """, base=request.host_url.rstrip("/"))
+
+# -----------------------------
+# Run the app
+# -----------------------------
+if __name__ == "__main__":
+    # For Render, you can keep this or use gunicorn via start command.
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
