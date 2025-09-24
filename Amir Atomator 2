@@ -1,0 +1,281 @@
+# main.py
+# Amir Automator Dashboard - A self-hosted all-in-one platform inspired by Emergent.sh, Zapier, Make.com, Replit, n8n, Bubble.io, and Render.
+#
+# Deployment Instructions:
+# 1. Create a GitHub repository and push this main.py and requirements.txt.
+# 2. For Render deployment:
+#    - Connect your GitHub repo to Render.
+#    - Set service type to "Web Service".
+#    - Runtime: Python.
+#    - Build Command: `pip install -r requirements.txt`.
+#    - Start Command: `gunicorn main:app`.
+#    - Environment Variables: SECRET_KEY (required, generate a strong one, e.g., via `python -c 'import secrets; print(secrets.token_hex(16))'`),
+#      BRAND_NAME (optional, default: Amir Automator),
+#      AI_BASE_URL (e.g., https://api.openai.com/v1, optional for AI features),
+#      AI_API_KEY (optional, required if AI_BASE_URL set),
+#      AI_MODEL (default: gpt-3.5-turbo),
+#      WHATSAPP_NUMBER (unused in this version, for future integrations).
+# 3. For local run: Install deps with `pip install -r requirements.txt`, then `python main.py` (uses Flask dev server).
+#    - Ensure write permissions for 'app.db' and 'uploads/' folder.
+# 4. Database: SQLite 'app.db' created automatically.
+# 5. Folders: 'uploads/' and 'apps/' created on-demand.
+# 6. Security: No authentication implemented for simplicity. Add Flask-Login for production. Code runner is sandboxed but not fully isolated.
+# 7. AI: Demo mode if env vars unset. Supports OpenAI-compatible APIs.
+# 8. Code Runner: Executes Python via subprocess (10s timeout, no shell access for safety).
+
+import os
+import json
+import io
+import csv
+import zipfile
+import tempfile
+import subprocess
+import sys
+import re
+import shutil
+from datetime import datetime
+from flask import Flask, request, render_template_string, flash, redirect, url_for, send_file, abort
+from werkzeug.utils import secure_filename
+import sqlite3
+import requests
+
+# Flask app setup
+app = Flask(__name__)
+app.secret_key = os.environ.get('SECRET_KEY', 'dev-secret-key-change-me-in-prod')
+brand_name = os.environ.get('BRAND_NAME', 'Amir Automator')
+
+# AI Configuration
+ai_base_url = os.environ.get('AI_BASE_URL')
+ai_api_key = os.environ.get('AI_API_KEY')
+ai_model = os.environ.get('AI_MODEL', 'gpt-3.5-turbo')
+
+def ai_generate(system_prompt, user_prompt):
+    """Helper to generate text using AI API or return demo output."""
+    if not ai_base_url or not ai_api_key:
+        # Demo mode - app still works without AI
+        return f"Demo AI response from {brand_name}: This is a placeholder for your prompt '{user_prompt[:50]}...' (system: {system_prompt[:20]})."
+    try:
+        response = requests.post(
+            f"{ai_base_url}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {ai_api_key}",
+                "Content-Type": "application/json"
+            },
+            json={
+                "model": ai_model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                "stream": False
+            },
+            timeout=30
+        )
+        response.raise_for_status()
+        return response.json()['choices'][0]['message']['content']
+    except Exception as e:
+        return f"AI unavailable (check env vars): {str(e)}"
+
+# Database initialization
+def get_db_connection():
+    conn = sqlite3.connect('app.db')
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    """Initialize SQLite database with required tables."""
+    conn = get_db_connection()
+    c = conn.cursor()
+    
+    # Leads table (homepage form)
+    c.execute('''CREATE TABLE IF NOT EXISTS leads
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  name TEXT, email TEXT, message TEXT,
+                  timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)''')
+    
+    # Pages table (page builder)
+    c.execute('''CREATE TABLE IF NOT EXISTS pages
+                 (slug TEXT PRIMARY KEY, title TEXT, body TEXT,
+                  timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)''')
+    
+    # Workflows table
+    c.execute('''CREATE TABLE IF NOT EXISTS workflows
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  name TEXT, json_steps TEXT,
+                  timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)''')
+    
+    # Webhook logs table (for integrations and workflow saves)
+    c.execute('''CREATE TABLE IF NOT EXISTS webhook_logs
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  name TEXT, method TEXT, headers TEXT, payload TEXT,
+                  timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)''')
+    
+    # Apps table (for hosting, stores metadata and ZIP blob)
+    c.execute('''CREATE TABLE IF NOT EXISTS apps
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  name TEXT, zip_data BLOB,
+                  timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)''')
+    
+    conn.commit()
+    conn.close()
+
+# Initialize DB on startup
+init_db()
+
+# Ensure directories
+os.makedirs('uploads', exist_ok=True)
+os.makedirs('apps', exist_ok=True)
+
+# Base HTML template (with basic CSS for cards/dashboard)
+BASE_HTML = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ title }} - {{ brand }}</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; background: #f4f4f4; line-height: 1.6; }
+        h1, h2 { color: #333; }
+        form { max-width: 600px; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+        input, textarea, select, button { width: 100%; padding: 10px; margin: 5px 0; box-sizing: border-box; border: 1px solid #ddd; border-radius: 4px; }
+        button { background: #007bff; color: white; border: none; cursor: pointer; }
+        button:hover { background: #0056b3; }
+        table { width: 100%; border-collapse: collapse; margin: 20px 0; background: white; }
+        th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+        th { background: #f2f2f2; }
+        .card-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px; }
+        .card { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); text-align: center; }
+        .card h3 { margin-top: 0; color: #007bff; }
+        .card a { display: inline-block; background: #007bff; color: white; padding: 10px 15px; text-decoration: none; border-radius: 4px; margin-top: 10px; }
+        .card a:hover { background: #0056b3; }
+        .results { background: #e9ecef; padding: 15px; border-radius: 4px; margin: 10px 0; white-space: pre-wrap; }
+        .flash { background: #d4edda; color: #155724; padding: 10px; border-radius: 4px; margin: 10px 0; }
+        .error { background: #f8d7da; color: #721c24; }
+        ul { list-style: none; padding: 0; }
+        li { background: white; margin: 10px 0; padding: 10px; border-radius: 4px; }
+        .deployed { color: green; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>{{ brand }}</h1>
+        <nav>
+            <a href="/">Home</a> | <a href="/dashboard">Dashboard</a> | <a href="/admin/leads">Admin Leads</a>
+        </nav>
+    </header>
+    {% with messages = get_flashed_messages() %}
+        {% if messages %}
+            {% for message in messages %}
+                <div class="flash">{{ message }}</div>
+            {% endfor %}
+        {% endif %}
+    {% endwith %}
+    {{ content|safe }}
+    <footer>
+        <p>&copy; 2023 {{ brand }}. Powered by Flask. <a href="/health">Health Check</a></p>
+    </footer>
+</body>
+</html>
+"""
+
+# Route: Homepage (/)
+@app.route('/', methods=['GET', 'POST'])
+def homepage():
+    if request.method == 'POST':
+        name = request.form.get('name', '').strip()
+        email = request.form.get('email', '').strip()
+        message = request.form.get('message', '').strip()
+        if name and email and message:
+            conn = get_db_connection()
+            c = conn.cursor()
+            c.execute("INSERT INTO leads (name, email, message) VALUES (?, ?, ?)",
+                      (name, email, message))
+            conn.commit()
+            conn.close()
+            flash('Thank you for your message! We\'ll get back to you soon.')
+        else:
+            flash('Please fill all fields.', 'error')
+        return redirect('/')
+    content = """
+    <h2>Welcome to {{ brand }}</h2>
+    <p>This is your all-in-one automation dashboard. Leave your details to get started or explore the tools.</p>
+    <form method="post">
+        <label>Name: <input type="text" name="name" required></label>
+        <label>Email: <input type="email" name="email" required></label>
+        <label>Message: <textarea name="message" rows="4" required placeholder="Tell us how we can help..."></textarea></label>
+        <button type="submit">Submit Lead</button>
+    </form>
+    <p><a href="/dashboard">Go to Dashboard</a></p>
+    """
+    return render_template_string(BASE_HTML, title='Home', brand=brand_name, content=content)
+
+# Route: Dashboard (/dashboard)
+@app.route('/dashboard')
+def dashboard():
+    content = """
+    <h2>Central Dashboard</h2>
+    <p>Access all modules and tools inspired by Zapier, n8n, Bubble, and more.</p>
+    <div class="card-grid">
+        <div class="card">
+            <h3>Page Builder</h3>
+            <p>Create and publish simple web pages like Bubble.io.</p>
+            <a href="/builder/pages">Manage Pages</a>
+        </div>
+        <div class="card">
+            <h3>Workflows</h3>
+            <p>Build automation workflows like Zapier or Make.com (JSON steps).</p>
+            <a href="/workflows">Manage Workflows</a>
+        </div>
+        <div class="card">
+            <h3>Integrations</h3>
+            <p>Inbound webhooks for triggers from external services (n8n-style).</p>
+            <a href="/integrations/webhook-test">Test Webhooks</a>
+        </div>
+        <div class="card">
+            <h3>Utility Tools</h3>
+            <p>Quick utilities for AI, text, code, and more (Replit-inspired).</p>
+            <a href="/tools/copywriter">Explore Tools</a>
+        </div>
+        <div class="card">
+            <h3>App Hosting</h3>
+            <p>Upload and "deploy" mini Flask apps (Render-like, simplified).</p>
+            <a href="/apps">Manage Apps</a>
+        </div>
+    </div>
+    """
+    return render_template_string(BASE_HTML, title='Dashboard', brand=brand_name, content=content)
+
+# Routes: Admin Leads (/admin/leads, /admin/leads.csv)
+@app.route('/admin/leads')
+def admin_leads():
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute("SELECT * FROM leads ORDER BY timestamp DESC")
+    leads = c.fetchall()
+    conn.close()
+    
+    leads_html = '<table><tr><th>ID</th><th>Name</th><th>Email</th><th>Message</th><th>Timestamp</th></tr>'
+    for lead in leads:
+        leads_html += f'<tr><td>{lead["id"]}</td><td>{lead["name"]}</td><td>{lead["email"]}</td><td>{lead["message"][:50]}...</td><td>{lead["timestamp"]}</td></tr>'
+    leads_html += '</table>'
+    
+    content = f"""
+    <h2>Admin: Leads Management</h2>
+    <p>Total leads: {len(leads)}</p>
+    {leads_html}
+    <p><a href="/admin/leads.csv"><button>Export as CSV</button></a></p>
+    """
+    return render_template_string(BASE_HTML, title='Admin Leads', brand=brand_name, content=content)
+
+@app.route('/admin/leads.csv')
+def export_leads_csv():
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute("SELECT * FROM leads ORDER BY timestamp DESC")
+    rows = c.fetchall()
+    conn.close()
+    
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(['id', 'name
